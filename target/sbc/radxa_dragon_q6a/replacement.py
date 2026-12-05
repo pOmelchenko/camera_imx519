@@ -101,7 +101,47 @@ def overlay_paths(blob, tree):
     return paths
 
 
-def camera_resources(tree, sensor, paths, pins, power_gpio):
+def camera_devices(tree, sensor):
+    """The sensor and a lens actuator referenced exclusively by that sensor."""
+    devices = {sensor: get(tree, sensor, "compatible").split()}
+    bus = posixpath.dirname(sensor)
+    lens = get(tree, sensor, "lens-focus", "x")
+    if lens:
+        others = [bus + "/" + name for name in listing(tree, bus) if name != posixpath.basename(sensor)]
+        if all(get(tree, child, "lens-focus", "x") != lens for child in others):
+            for child in others:
+                if get(tree, child, "phandle", "x") == lens and get(tree, child, "compatible"):
+                    devices[child] = get(tree, child, "compatible").split()
+    return devices
+
+
+def port_profiles(blobs, tree, bus, phy, known_sensors):
+    """Find route owners, sensor extensions and CCI timing overlays on one port."""
+    paths = {profile: overlay_paths(blob, tree) for profile, blob in blobs.items()}
+    devices = set(known_sensors)
+    for fragments in paths.values():
+        for node in fragments:
+            if node.startswith(bus + "/"):
+                parts = node[len(bus) + 1:].split("/")
+                if any(part.split("@")[0] == "endpoint" for part in parts[1:]):
+                    devices.add(bus + "/" + parts[0])
+    # Power and clock fragments can be shipped separately from the sensor graph.
+    resources = set()
+    all_paths = {path for fragments in paths.values() for path in fragments}
+    pins = get(tree, "/__symbols__", "tlmm")
+    for device in devices:
+        if get(tree, device, "compatible"):
+            resources.update(camera_resources(tree, camera_devices(tree, device), all_paths, pins, None))
+    owned = devices | resources
+    return {
+        profile: fragments for profile, fragments in paths.items()
+        if any(under(path, phy) or any(under(path, node) for node in owned) for path in fragments)
+        or any("clock-frequency" in listing(blobs[profile], source, "-p")
+               for source in fragments.get(bus, ()))
+    }
+
+
+def camera_resources(tree, devices, paths, pins, power_gpio):
     """Only clocks, regulators and pin groups actually referenced by the old camera."""
     candidates = {}
     resources = set()
@@ -119,7 +159,7 @@ def camera_resources(tree, sensor, paths, pins, power_gpio):
             if (gpio and gpio.split()[:2] == power_gpio.split()[:2]
                     and get(tree, path, "regulator-always-on", "bx") == ""):
                 resources.add(path)
-    pending = [sensor, *resources]
+    pending = [*devices, *resources]
     while pending:
         node = pending.pop()
         for prop in listing(tree, node, "-p"):
@@ -134,23 +174,23 @@ def camera_resources(tree, sensor, paths, pins, power_gpio):
     return resources
 
 
-def check_removal(blob, paths, current, merged, prior, sensor, rx, port):
+def check_removal(blob, paths, all_paths, current, merged, prior, devices, new_devices, rx, bus, port):
     """Everything besides the old route and its private resources must survive."""
     pins = get(current, "/__symbols__", "tlmm")
     power_gpio = get(merged, f"/imx519-{port}-enable", "gpios", "x")
-    private = {p for p in camera_resources(current, sensor, paths, pins, power_gpio)
+    private = {p for p in camera_resources(current, devices, all_paths, pins, power_gpio)
                if not exists(prior, p) and not exists(merged, p)}
     for path, sources in paths.items():
-        if under(path, sensor) or under(path, rx) or any(under(path, p) for p in private):
+        if under(path, rx) or any(under(path, node) for node in (*devices, *private)):
             continue
         if not exists(merged, path):
             raise ValueError(f"{blob.name} также настраивает {path}. Автозамена невозможна.")
         for source in sources:
             for prop in listing(blob, source, "-p"):
-                # IMX296 sets its dedicated CCI bus to 100 kHz. On an otherwise
-                # empty bus IMX519 can return to the board's own clock setting.
-                if (prop == "clock-frequency" and path == posixpath.dirname(sensor)
-                        and listing(current, path) == [posixpath.basename(sensor)]):
+                # Changing CCI timing is safe only when the bus belongs to this camera.
+                if (prop == "clock-frequency" and path == bus
+                        and set(listing(current, bus)) <= {posixpath.basename(node) for node in devices}
+                        and set(listing(merged, bus)) <= {posixpath.basename(node) for node in new_devices}):
                     continue
                 if prop in ("phandle", "linux,phandle"):
                     continue
