@@ -159,6 +159,33 @@ def catalog_paths(blobs, tree):
     return {profile: fragment_paths(blob, destinations[profile]) for profile, blob in blobs.items()}
 
 
+def check_catalog_removal(blobs, retirements, tree):
+    """Reject retirements that would break a retained overlay at the next boot rebuild."""
+    removing = blobs.keys() & retirements.keys()
+    if not removing:
+        return
+
+    def symbols(blob, table):
+        if table not in listing(blob, "/"):
+            return set()
+        return set(listing(blob, "/" + table, "-p"))
+
+    removed_exports = {symbol: profile for profile in sorted(removing)
+                       for symbol in symbols(blobs[profile], "__symbols__")}
+    if not removed_exports:
+        return
+
+    retained = {profile: blob for profile, blob in blobs.items() if profile not in removing}
+    retained_exports = set().union(*(symbols(blob, "__symbols__") for blob in retained.values()))
+    removed_symbols = removed_exports.keys() - retained_exports
+    for blob in retained.values():
+        for symbol in sorted(symbols(blob, "__fixups__") & removed_symbols):
+            if not get(tree, "/__symbols__", symbol):
+                provider = PurePosixPath(removed_exports[symbol]).name
+                raise ValueError(f"{provider} экспортирует {symbol}, который нужен {blob.name}. "
+                                 "Автозамена невозможна.")
+
+
 def camera_devices(tree, sensor):
     """The sensor and a lens actuator referenced exclusively by that sensor."""
     devices = {sensor: get(tree, sensor, "compatible").split()}

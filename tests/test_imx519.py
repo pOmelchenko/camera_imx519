@@ -626,6 +626,23 @@ class InstallerTest(unittest.TestCase):
         self.assertIn(neighbor, selected)
         self.assertNotIn(old, selected)
 
+    def test_optional_replacement_rejects_retiring_a_required_provider(self):
+        old = self.old_camera("cam3", "21", """&{/} {
+            shared_power: optional-power { compatible = "regulator-fixed"; };
+        };
+        &cci1_i2c1 { previous@21 { vana-supply = <&shared_power>; }; };""")
+        neighbor = self.overlay("neighbor", """&cci1_i2c0 {
+            camera@21 { compatible = "sony,imx296"; vana-supply = <&shared_power>; };
+        };""")
+        alternate = self.stock.with_name("optional-camera.conf")
+        alternate.write_text(self.original + f"devicetree-overlay {old} {neighbor}\n")
+        before = self.snapshot()
+
+        with self.assertRaisesRegex(ValueError, "shared_power"):
+            self.install("cam3")
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.modules.exists())
+
     def test_optional_overlay_dependencies_do_not_block_camera_installation(self):
         panel = self.overlay("z-panel", "&{/} { optional_panel: spare-panel {}; };")
         tuning = self.overlay("b-tuning", "&optional_panel { optional_timing: timing {}; };")

@@ -13,8 +13,8 @@ import tempfile
 
 from drivers import MODULES, prepare_modules
 from ports import PORTS
-from replacement import (camera_devices, check_removal, endpoints, exists, get, listing, overlay_paths, port_profiles,
-                         preserve_cma, routes, sensor_on_port)
+from replacement import (camera_devices, check_catalog_removal, check_removal, endpoints, exists, get,
+                         listing, overlay_paths, port_profiles, preserve_cma, routes, sensor_on_port)
 
 HERE = Path(__file__).resolve().parent
 ESP = Path("/boot/efi")
@@ -477,13 +477,14 @@ def install(esp, token, kernel, work, port, modules_file, devices, replace=False
         raise ValueError(f"Некорректная привязка IMX519 к AK7375 на {port.upper()}.")
     # Radxa rebuilds the default entry from all active catalog DTBOs. Retire
     # competing profiles even if they only appear in alternate BLS entries.
-    unused = {"/" + blob.relative_to(esp).as_posix(): blob for blob in sorted(catalog.glob("*.dtbo"))
-              if "/" + blob.relative_to(esp).as_posix() not in wanted
-              and "/" + blob.relative_to(esp).as_posix() not in retirements}
+    catalog_blobs = {"/" + blob.relative_to(esp).as_posix(): blob for blob in sorted(catalog.glob("*.dtbo"))}
+    unused = {profile: blob for profile, blob in catalog_blobs.items()
+              if profile not in wanted and profile not in retirements}
     for profile in port_profiles(unused, current, bus, phy, known_sensors, optional=True):
         retirements[profile] = hashlib.sha256(unused[profile].read_bytes()).hexdigest()
     for profile in replaced:
         retirements[profile] = hashlib.sha256(old_blobs[profile].read_bytes()).hexdigest()
+    check_catalog_removal(catalog_blobs, retirements, merged)
     renames, archives, updates = retire_catalog_profiles(esp, catalog, entry, retirements)
     if previous:
         confirm_replacement(port, compatible, retirements, replace)
