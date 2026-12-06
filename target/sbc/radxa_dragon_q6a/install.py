@@ -13,8 +13,8 @@ import tempfile
 
 from drivers import MODULES, prepare_modules
 from ports import PORTS
-from replacement import (check_removal, endpoints, exists, get, listing, overlay_paths,
-                         preserve_cma, routes, sensor_on_port)
+from replacement import (camera_devices, check_catalog_removal, check_removal, endpoints, exists, get,
+                         listing, overlay_paths, port_profiles, preserve_cma, routes, sensor_on_port)
 
 HERE = Path(__file__).resolve().parent
 ESP = Path("/boot/efi")
@@ -225,40 +225,56 @@ def verify_peripherals(tree, devices):
                 checked.add(parent)
 
 
-def retire_catalog_profile(esp, catalog, entry, profile, digest):
-    """Plan how to disable a catalog item without invalidating other BLS entries."""
-    old = efi_file(esp, profile)
-    if old.parent != catalog or old.suffix != ".dtbo" or not old.exists():
-        return None
-    data = old.read_bytes()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError(f"Содержимое {old.name} изменилось. Нельзя автоматически отключить профиль.")
-    inactive = old.with_suffix(".dtbo.disabled")
-    if inactive.exists() and inactive.read_bytes() != data:
-        raise ValueError(f"В {inactive.name} уже сохранён другой оверлей.")
-    archive = catalog.parent / "imx519-saved-overlays" / (digest + ".dtbo")
-    archived = "/" + archive.relative_to(esp).as_posix()
+def retire_catalog_profiles(esp, catalog, entry, profiles):
+    """Plan one rewrite per alternate entry, even when it uses several retired DTBOs."""
+    renames = {}
+    archives = {}
+    redirects = {}
+    for profile, digest in profiles.items():
+        old = efi_file(esp, profile)
+        if old.parent != catalog or old.suffix != ".dtbo" or not old.exists():
+            continue
+        data = old.read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"Содержимое {old.name} изменилось. Нельзя автоматически отключить профиль.")
+        inactive = old.with_suffix(".dtbo.disabled")
+        if inactive.exists() and inactive.read_bytes() != data:
+            raise ValueError(f"В {inactive.name} уже сохранён другой оверлей.")
+        archive = catalog.parent / "imx519-saved-overlays" / (digest + ".dtbo")
+        renames[old] = inactive
+        redirects[profile.casefold()] = (archive, data)
+
+    if not redirects:
+        return renames, archives, {}
+
     updates = {}
+
+    def relocate(match):
+        value = match.group()
+        target = redirects.get(str(PurePosixPath(value)).casefold())
+        if target is None:
+            return value
+        archive, data = target
+        if archive.exists() and archive.read_bytes() != data:
+            raise ValueError(f"Архивная копия {archive} отличается от прежнего профиля.")
+        archives[archive] = data
+        return "/" + archive.relative_to(esp).as_posix()
+
     for other in entry.parent.glob("*.conf"):
         if other == entry:
             continue
         lines = other.read_bytes().decode().splitlines(keepends=True)
         # EFI paths are case insensitive. Preserve surrounding whitespace and fields.
-        def relocate(match):
-            value = match.group()
-            return archived if str(PurePosixPath(value)).casefold() == profile.casefold() else value
-
         updated = [re.sub(r"\S+", relocate, line) if line.split()[:1] == ["devicetree-overlay"]
                    else line for line in lines]
         if updated != lines:
             updates[other] = "".join(updated).encode()
-    if updates and archive.exists() and archive.read_bytes() != data:
-        raise ValueError(f"Архивная копия {archive} отличается от прежнего профиля.")
-    return old, inactive, archive, updates, data
+    return renames, archives, updates
 
 
-def confirm_replacement(port, compatible, profile, replace):
-    detail = f"{port.upper()}: {' '.join(compatible)} ({PurePosixPath(profile).name}) → IMX519."
+def confirm_replacement(port, compatible, profiles, replace):
+    names = ', '.join(PurePosixPath(profile).name for profile in profiles)
+    detail = f"{port.upper()}: {' '.join(compatible)} ({names}) → IMX519."
     print(detail)
     if replace:
         return
@@ -336,56 +352,59 @@ def install(esp, token, kernel, work, port, modules_file, devices, replace=False
                 or any(endpoints(tree, bus)))
 
     wanted = list(old)
-    previous = None
-    replaced = None
-    retirement = None
+    previous = {}
+    replaced = []
+    retirements = {}
+    known_sensors = {sensor}
+    old_blobs = {profile: efi_file(esp, profile) for profile in old}
     extra_files = {}
     merged = current
     # A repeated installation before reboot can still see the driver we retired.
     marker = f"# q6a-imx519 replaced {port} "
+    catalog_marker = f"# q6a-camera retirements {port} "
     configured = linked(current)
     protected = dict(devices)
     for line in lines:
-        if not line.startswith("# q6a-imx519 replaced "):
+        if line.startswith(catalog_marker):
+            retirements.update({profile: digest for profile, digest in json.loads(line[len(catalog_marker):]).items()
+                                if profile not in old and profile != camera})
+            continue
+        if not re.match(r"^# q6a-(?:ar0234|imx296|imx519) replaced ", line):
             continue
         _, _, _, saved_port, payload = line.split(maxsplit=4)
         if saved_port not in PORTS:
             continue
-        node, compatible, profile, digest, saved_boot = json.loads(payload)
-        saved_camera = "/" + (catalog / built[saved_port].name).relative_to(esp).as_posix()
+        node, compatible, profile, digest, saved_boot, *related = json.loads(payload)
         saved_bus = get(current, "/__symbols__", PORTS[saved_port][0])
-        present = saved_camera in old
-        if saved_port == "cam3":
-            present = any(cam3_camera_path(PurePosixPath(saved_camera).parent, p) for p in old)
-        if not present or str(PurePosixPath(node).parent) != saved_bus:
+        if str(PurePosixPath(node).parent) != saved_bus:
             continue
-        if saved_boot == boot_id and protected.get(node) == compatible:
-            del protected[node]
-        if saved_port == port and configured and profile not in old:
-            retirement = retire_catalog_profile(esp, catalog, entry, profile, digest)
+        former = related[0] if related else {node: compatible}
+        if saved_boot == boot_id:
+            for device, identity in former.items():
+                found = get(current, device, "compatible")
+                if (str(PurePosixPath(device).parent) == saved_bus and protected.get(device) == identity
+                        and (not found or found.split() != identity)):
+                    del protected[device]
+        if saved_port == port:
+            known_sensors.update(former)
+            if configured and profile not in old:
+                retirements[profile] = digest
     if not configured and occupied(current):
         old_node, compatible, old_rx = sensor_on_port(current, bus, phy, port)
-        if camera in old:
-            raise ValueError(f"{port.upper()} занят конфликтующими профилями, включая IMX519.")
-        owners = []
-        for index, profile in enumerate(old):
-            blob = efi_file(esp, profile)
-            paths = overlay_paths(blob, current)
-            if old_node in paths or old_rx in paths:
-                owners.append((index, blob, paths))
-        if len(owners) != 1 or old_node not in owners[0][2] or old_rx not in owners[0][2]:
-            raise ValueError(f"{port.upper()} занят. Прежний маршрут не принадлежит одному отдельному оверлею.")
-        index, blob, paths = owners[0]
-        prior = assemble("prior.dtb", old[:index])
-        remaining = assemble("without-camera.dtb", old[:index] + old[index + 1:])
-        if exists(remaining, old_node) or occupied(remaining):
+        previous = camera_devices(current, old_node)
+        known_sensors.update(previous)
+        owners = port_profiles(old_blobs, current, bus, phy, known_sensors)
+        if not (any(old_node in paths for paths in owners.values())
+                and any(old_rx in paths for paths in owners.values())):
+            raise ValueError(f"{port.upper()} занят. Прежний маршрут не принадлежит отдельному оверлею.")
+        remaining = assemble("without-camera.dtb", [profile for profile in old if profile not in owners])
+        if any(exists(remaining, node) for node in previous) or occupied(remaining):
             raise ValueError(f"{port.upper()} занят также в базовом DTB или другом оверлее.")
-        replaced = wanted[index]
-        wanted[index] = camera
+        replaced = [profile for profile in old if profile in owners and profile != camera]
+        first = next(i for i, profile in enumerate(old) if profile in owners)
+        wanted = [profile for profile in old if profile not in owners]
+        wanted.insert(first, camera)
         merged = assemble("camera.dtb", wanted)
-        digest = hashlib.sha256(blob.read_bytes()).hexdigest()
-        retirement = retire_catalog_profile(esp, catalog, entry, replaced, digest)
-        previous = (old_node, compatible)
     elif configured and legacy_camera in old and legacy_camera != camera:
         wanted[wanted.index(legacy_camera)] = camera
         merged = assemble("camera.dtb", wanted)
@@ -414,8 +433,13 @@ def install(esp, token, kernel, work, port, modules_file, devices, replace=False
             merged = assemble("camera.dtb", wanted)
         elif differences:
             raise ValueError("Профиль меняет конфигурацию существующего пула CMA.")
-    if replaced:
-        check_removal(blob, paths, current, merged, prior, old_node, old_rx, port)
+
+    if previous:
+        all_paths = {path for paths in owners.values() for path in paths}
+        new_devices = camera_devices(merged, sensor)
+        for profile in replaced:
+            check_removal(old_blobs[profile], owners[profile], all_paths, current, merged,
+                          remaining, previous, new_devices, old_rx, bus, port)
 
     if not linked(merged) or [n for n in listing(merged, phy) if n.split("@")[0] == "endpoint"] != ["endpoint"]:
         raise ValueError(f"Проверка связи {port.upper()} с CSIPHY{phy_index} не прошла.")
@@ -442,21 +466,42 @@ def install(esp, token, kernel, work, port, modules_file, devices, replace=False
             unrelated = set(listing(merged, bus)) - {"imx519@1a", "ak7375@c"}
             if unrelated:
                 raise ValueError("Частота I²C изменится для других устройств на CAM3: " + ", ".join(sorted(unrelated)))
-    if previous and protected.get(previous[0]) == previous[1]:
-        del protected[previous[0]]
+    for node, identity in previous.items():
+        if protected.get(node) == identity:
+            del protected[node]
     verify_peripherals(merged, protected)
     verify_peripherals(merged, {sensor: ["sony,imx519"], lens: ["asahi-kasei,ak7375"]})
     lens_handle = get(merged, lens, "phandle", "x")
     if (not lens_handle or get(merged, sensor, "lens-focus", "x") != lens_handle
             or get(merged, sensor, "reg", "x") != "1a" or get(merged, lens, "reg", "x") != "c"):
         raise ValueError(f"Некорректная привязка IMX519 к AK7375 на {port.upper()}.")
-    if replaced:
-        confirm_replacement(port, previous[1], replaced, replace)
+    # Radxa rebuilds the default entry from all active catalog DTBOs. Retire
+    # competing profiles even if they only appear in alternate BLS entries.
+    catalog_blobs = {"/" + blob.relative_to(esp).as_posix(): blob for blob in sorted(catalog.glob("*.dtbo"))}
+    unused = {profile: blob for profile, blob in catalog_blobs.items()
+              if profile not in wanted and profile not in retirements}
+    for profile in port_profiles(unused, current, bus, phy, known_sensors, optional=True):
+        retirements[profile] = hashlib.sha256(unused[profile].read_bytes()).hexdigest()
+    for profile in replaced:
+        retirements[profile] = hashlib.sha256(old_blobs[profile].read_bytes()).hexdigest()
+    check_catalog_removal(catalog_blobs, retirements, merged)
+    renames, archives, updates = retire_catalog_profiles(esp, catalog, entry, retirements)
+    if previous:
+        confirm_replacement(port, compatible, retirements, replace)
         lines = [line for line in lines if not line.startswith(marker)]
+    if renames:
+        lines = [line for line in lines if not line.startswith(catalog_marker)]
     next_entry = (replace_field(lines, "devicetree-overlay", " ".join(wanted))
                   if wanted != old else "".join(lines).encode())
-    if replaced:
-        next_entry = next_entry.rstrip(b"\n") + b"\n" + (marker + json.dumps([*previous, replaced, digest, boot_id]) + "\n").encode()
+    if previous:
+        markers = (marker + json.dumps([old_node, compatible, profile, digest, boot_id, previous]) + "\n"
+                   for profile, digest in retirements.items())
+        next_entry = next_entry.rstrip(b"\n") + b"\n" + "".join(markers).encode()
+    elif renames:
+        # A fresh install can retire a provider before its dependent profiles.
+        # Save the validated plan before any rename so retry needs no symbols from it.
+        payload = catalog_marker + json.dumps(retirements) + "\n"
+        next_entry = next_entry.rstrip(b"\n") + b"\n" + payload.encode()
     files = extra_files
     for p, blob in built.items():
         enabled = catalog / blob.name
@@ -477,19 +522,18 @@ def install(esp, token, kernel, work, port, modules_file, devices, replace=False
     if missing:
         separator = b"\n" if config and not config.endswith(b"\n") else b""
         write_if_changed(modules_file, config + separator + ("\n".join(missing) + "\n").encode(), backup=True)
-    if retirement:
-        old_file, inactive, archive, updates, data = retirement
-        if updates:
-            archive.parent.mkdir(exist_ok=True)
-            write_if_changed(archive, data)
-            for other, new_config in updates.items():
-                write_if_changed(other, new_config, backup=True)
+    for archive, data in archives.items():
+        archive.parent.mkdir(exist_ok=True)
+        write_if_changed(archive, data)
+    for other, new_config in updates.items():
+        write_if_changed(other, new_config, backup=True)
     if write_if_changed(entry, next_entry, backup=True):
         changed = True
     if (next_loader or loader.exists()) and write_if_changed(loader, next_loader, backup=True):
         changed = True
-    if retirement:
-        os.replace(old_file, inactive)
+    for source, inactive in renames.items():
+        os.replace(source, inactive)
+        changed = True
     if enabled_camera in files and inactive_camera.exists() and inactive_camera.read_bytes() == files[enabled_camera]:
         inactive_camera.unlink()
     return entry, changed

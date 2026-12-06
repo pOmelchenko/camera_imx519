@@ -315,7 +315,10 @@ class InstallerTest(unittest.TestCase):
         profile = "/RadxaOS/test-kernel/dtbo/imx519-cam3-100khz.dtbo"
         self.assertIn(profile, self.stock.read_text())
         self.assertNotIn(profile, saved.read_text())
-        self.assertEqual(old.read_bytes(), (self.catalog / old.name).read_bytes())
+        self.assertFalse((self.catalog / old.name).exists())
+        self.assertEqual(old.read_bytes(), (self.catalog / (old.name + ".disabled")).read_bytes())
+        archived = self.installer.fields(saved.read_text().splitlines(), "devicetree-overlay")[0][-1]
+        self.assertEqual((self.esp / archived[1:]).read_bytes(), old.read_bytes())
         get = self.installer.get
         self.assertEqual(get(self.root / "camera.dtb", "/cci1/bus1", "clock-frequency", "u"), "100000")
         self.assertEqual(get(self.root / "camera.dtb", "/cci1/bus0", "clock-frequency", "u"), "1000000")
@@ -334,9 +337,12 @@ class InstallerTest(unittest.TestCase):
         rollback = self.stock.with_name("cam3-original.conf")
         rollback.write_bytes(self.stock.read_bytes())
         self.assertTrue(self.install("cam3")[1])
-        self.assertEqual(legacy.read_bytes(), backup)
-        self.assertIn(legacy.name, rollback.read_text())
-        self.assertNotIn(legacy.name, self.stock.read_text())
+        self.assertFalse(legacy.exists())
+        self.assertEqual(legacy.with_suffix(".dtbo.disabled").read_bytes(), backup)
+        archived = self.installer.fields(rollback.read_text().splitlines(), "devicetree-overlay")[0][-1]
+        self.assertEqual((self.esp / archived[1:]).read_bytes(), backup)
+        selected = self.installer.fields(self.stock.read_text().splitlines(), "devicetree-overlay")[0]
+        self.assertNotIn(f"/RadxaOS/test-kernel/dtbo/{legacy.name}", selected)
         self.assertEqual(self.installer.get(self.root / "camera.dtb", "/imx519-cam3-enable", "regulator-always-on", "bx"), "")
         self.assertEqual(self.installer.get(self.root / "camera.dtb", "/cci1/bus1", "clock-frequency", "u"), "100000")
         self.assertFalse(self.install("cam3")[1])
@@ -556,6 +562,172 @@ class InstallerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "отдельному оверлею"):
             self.install(replace=True)
         self.assertEqual(before, self.snapshot())
+
+    def test_replace_keeps_power_overlay_used_by_other_connector(self):
+        power = self.overlay("shared-power", """&{/} {
+            shared_power: shared-power { compatible = "regulator-fixed"; };
+        };""")
+        old = self.old_camera("cam1", "21", """&cci0_i2c0 {
+            previous@21 { vana-supply = <&shared_power>; };
+        };""")
+        neighbor = self.overlay("neighbor", """&cci1_i2c0 {
+            neighboring-camera@21 { compatible = "sony,imx296"; vana-supply = <&shared_power>; };
+        };""")
+        self.stock.write_text(self.original + f"devicetree-overlay {power} {old} {neighbor}\n")
+
+        self.assertTrue(self.install("cam1", replace=True)[1])
+        selected = self.installer.fields(self.stock.read_text().splitlines(), "devicetree-overlay")[0]
+        self.assertIn(power, selected)
+        self.assertIn(neighbor, selected)
+        self.assertNotIn(old, selected)
+        self.assertTrue((self.esp / power[1:]).exists())
+        self.assertTrue((self.esp / (old[1:] + ".disabled")).exists())
+
+    def test_optional_camera_retires_separate_lens_and_power_overlays(self):
+        power = self.overlay("optional-power", """&{/} {
+            optional_power: optional-power { compatible = "regulator-fixed"; };
+        };""")
+        lens = self.overlay("optional-lens", """&cci1_i2c1 {
+            optional_lens: old-lens@c { compatible = "asahi-kasei,ak7375"; reg = <0xc>;
+                vdd-supply = <&optional_power>;
+            };
+        };""")
+        old = self.old_camera("cam3", "21", """&cci1_i2c1 {
+            previous@21 { lens-focus = <&optional_lens>; };
+        };""")
+        alternate = self.stock.with_name("optional-camera.conf")
+        alternate.write_text(self.original + f"devicetree-overlay {power} {lens} {old}\n")
+        old_bytes = [(self.esp / profile[1:]).read_bytes() for profile in (power, lens, old)]
+
+        self.assertTrue(self.install("cam3")[1])
+        self.assertFalse(self.install("cam3")[1])
+        self.assertFalse(any((self.esp / profile[1:]).exists() for profile in (power, lens, old)))
+        archived = self.installer.fields(alternate.read_text().splitlines(), "devicetree-overlay")[0]
+        self.assertEqual([(self.esp / path[1:]).read_bytes() for path in archived], old_bytes)
+
+    def test_replace_keeps_shared_second_clock_of_retained_camera(self):
+        clock = self.overlay("shared-clock", """&{/} {
+            shared_clk: shared-clock { compatible = "fixed-clock"; #clock-cells = <0>; };
+        };""")
+        old = self.old_camera("cam1", "21", """&cci0_i2c0 {
+            previous@21 { clocks = <&shared_clk>; };
+        };""")
+        neighbor = self.overlay("neighbor", """&{/} {
+            primary_clk: primary-clock { compatible = "fixed-clock"; #clock-cells = <0>; };
+        };
+        &cci1_i2c0 { neighboring-camera@21 {
+            compatible = "sony,imx296"; clocks = <&primary_clk>, <&shared_clk>;
+        }; };""")
+        self.stock.write_text(self.original + f"devicetree-overlay {clock} {old} {neighbor}\n")
+
+        self.assertTrue(self.install("cam1", replace=True)[1])
+        selected = self.installer.fields(self.stock.read_text().splitlines(), "devicetree-overlay")[0]
+        self.assertIn(clock, selected)
+        self.assertIn(neighbor, selected)
+        self.assertNotIn(old, selected)
+
+    def test_optional_replacement_rejects_retiring_a_required_provider(self):
+        old = self.old_camera("cam3", "21", """&{/} {
+            shared_power: optional-power { compatible = "regulator-fixed"; };
+        };
+        &cci1_i2c1 { previous@21 { vana-supply = <&shared_power>; }; };""")
+        neighbor = self.overlay("neighbor", """&cci1_i2c0 {
+            camera@21 { compatible = "sony,imx296"; vana-supply = <&shared_power>; };
+        };""")
+        alternate = self.stock.with_name("optional-camera.conf")
+        alternate.write_text(self.original + f"devicetree-overlay {old} {neighbor}\n")
+        before = self.snapshot()
+
+        with self.assertRaisesRegex(ValueError, "shared_power"):
+            self.install("cam3")
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.modules.exists())
+
+    def test_optional_overlay_dependencies_do_not_block_camera_installation(self):
+        panel = self.overlay("z-panel", "&{/} { optional_panel: spare-panel {}; };")
+        tuning = self.overlay("b-tuning", "&optional_panel { optional_timing: timing {}; };")
+        touch = self.overlay("a-touch", "&optional_timing { enabled; };")
+        # A detached fragment may belong to a profile unavailable on this boot.
+        detached = self.overlay("detached-panel", "&unavailable_panel { brightness = <100>; };")
+        alternate = self.stock.with_name("display-recovery.conf")
+        alternate.write_text(self.original + f"devicetree-overlay {panel} {tuning} {touch}\n")
+        before = {path: path.read_bytes() for path in (alternate, *(self.esp / profile[1:]
+                                                                   for profile in (panel, tuning, touch, detached)))}
+
+        self.assertTrue(self.install("cam3")[1])
+        self.assertFalse(self.install("cam3")[1])
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_optional_camera_extension_is_retired_with_its_symbol_provider(self):
+        old = self.old_camera("cam3", "21", """&cci1_i2c1 {
+            optional_sensor: previous@21 {};
+        };""")
+        extension = self.overlay("z-optional-clock", "&optional_sensor { vendor,timing = <100>; };")
+        alternate = self.stock.with_name("camera-recovery.conf")
+        alternate.write_text(self.original + f"devicetree-overlay {old} {extension}\n")
+        old_bytes = [(self.esp / profile[1:]).read_bytes() for profile in (old, extension)]
+
+        rename = self.installer.os.replace
+
+        def interrupted(src, dst):
+            if Path(src) == self.esp / extension[1:]:
+                raise OSError("power loss after retiring the symbol provider")
+            return rename(src, dst)
+
+        with patch.object(self.installer.os, "replace", side_effect=interrupted), self.assertRaises(OSError):
+            self.install("cam3")
+        self.assertFalse((self.esp / old[1:]).exists())
+        self.assertTrue(self.install("cam3")[1])
+        self.assertFalse(self.install("cam3")[1])
+        paths = self.installer.fields(alternate.read_text().splitlines(), "devicetree-overlay")[0]
+        self.assertEqual([(self.esp / path[1:]).read_bytes() for path in paths], old_bytes)
+        self.assertEqual([(self.esp / (path[1:] + ".disabled")).read_bytes()
+                          for path in (old, extension)], old_bytes)
+        self.assertFalse(any((self.esp / path[1:]).exists() for path in (old, extension)))
+
+    def test_complete_replacement_retires_camera_variants_and_cci_overlay_together(self):
+        power = self.overlay("old-cam3-power", """&{/} {
+            old_supply: old-cam3-supply { compatible = "regulator-fixed"; };
+        };""")
+        old = self.old_camera("cam3", "21", """&cci1_i2c1 {
+            previous@21 { vana-supply = <&old_supply>; };
+        };""")
+        clock = self.overlay("cci1-100khz", "&cci1_i2c1 { clock-frequency = <100000>; };")
+        alternate_camera = self.catalog / "standalone-cam3.dtbo"
+        shutil.copyfile(self.esp / old[1:], alternate_camera)
+        standby = "/" + alternate_camera.relative_to(self.esp).as_posix()
+        unrelated = self.overlay("display-unused", '&{/} { panel { compatible = "btt,panel"; }; };')
+        self.stock.write_text(self.original + f"devicetree-overlay {power} {old} {clock}\n")
+        recovery = self.stock.with_name("recovery.conf")
+        recovery.write_text(self.original + f"devicetree-overlay {power} {standby} {clock}\n")
+        old_bytes = {profile: (self.esp / profile[1:]).read_bytes() for profile in (power, old, clock, standby)}
+
+        rename = self.installer.os.replace
+
+        def interrupted(src, dst):
+            if Path(src) == self.esp / clock[1:]:
+                raise OSError("power loss before retiring the clock overlay")
+            return rename(src, dst)
+
+        with patch.object(self.installer.os, "replace", side_effect=interrupted), self.assertRaises(OSError):
+            self.install("cam3", replace=True)
+        with patch("builtins.input", side_effect=AssertionError):
+            self.install("cam3")
+
+        for profile, data in old_bytes.items():
+            self.assertFalse((self.esp / profile[1:]).exists())
+            self.assertEqual((self.esp / (profile[1:] + ".disabled")).read_bytes(), data)
+        self.assertTrue((self.esp / unrelated[1:]).is_file())
+        saved = self.installer.fields(recovery.read_text().splitlines(), "devicetree-overlay")[0]
+        self.assertEqual([(self.esp / profile[1:]).read_bytes() for profile in saved],
+                         [old_bytes[power], old_bytes[standby], old_bytes[clock]])
+        self.assertFalse(self.installer.exists(self.root / "current.dtb", "/cci1/bus1/previous@21"))
+        active = sorted(self.catalog.glob("*.dtbo"))
+        regenerated = self.root / "regenerated.dtb"
+        subprocess.run(["fdtoverlay", "-i", self.images / "board.dtb", "-o", regenerated, *active], check=True)
+        self.assertFalse(self.installer.exists(regenerated, "/cci1/bus1/previous@21"))
+        self.assertFalse(self.installer.exists(regenerated, "/old-cam3-supply"))
+        self.assertFalse(self.install("cam3")[1])
 
     def test_retires_catalog_after_interruption_on_retry(self):
         old = self.old_camera()
