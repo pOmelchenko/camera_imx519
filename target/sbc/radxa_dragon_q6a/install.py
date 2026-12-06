@@ -361,9 +361,14 @@ def install(esp, token, kernel, work, port, modules_file, devices, replace=False
     merged = current
     # A repeated installation before reboot can still see the driver we retired.
     marker = f"# q6a-imx519 replaced {port} "
+    catalog_marker = f"# q6a-camera retirements {port} "
     configured = linked(current)
     protected = dict(devices)
     for line in lines:
+        if line.startswith(catalog_marker):
+            retirements.update({profile: digest for profile, digest in json.loads(line[len(catalog_marker):]).items()
+                                if profile not in old and profile != camera})
+            continue
         if not re.match(r"^# q6a-(?:ar0234|imx296|imx519) replaced ", line):
             continue
         _, _, _, saved_port, payload = line.split(maxsplit=4)
@@ -475,7 +480,7 @@ def install(esp, token, kernel, work, port, modules_file, devices, replace=False
     unused = {"/" + blob.relative_to(esp).as_posix(): blob for blob in sorted(catalog.glob("*.dtbo"))
               if "/" + blob.relative_to(esp).as_posix() not in wanted
               and "/" + blob.relative_to(esp).as_posix() not in retirements}
-    for profile in port_profiles(unused, current, bus, phy, known_sensors):
+    for profile in port_profiles(unused, current, bus, phy, known_sensors, optional=True):
         retirements[profile] = hashlib.sha256(unused[profile].read_bytes()).hexdigest()
     for profile in replaced:
         retirements[profile] = hashlib.sha256(old_blobs[profile].read_bytes()).hexdigest()
@@ -483,12 +488,19 @@ def install(esp, token, kernel, work, port, modules_file, devices, replace=False
     if previous:
         confirm_replacement(port, compatible, retirements, replace)
         lines = [line for line in lines if not line.startswith(marker)]
+    if renames:
+        lines = [line for line in lines if not line.startswith(catalog_marker)]
     next_entry = (replace_field(lines, "devicetree-overlay", " ".join(wanted))
                   if wanted != old else "".join(lines).encode())
     if previous:
         markers = (marker + json.dumps([old_node, compatible, profile, digest, boot_id, previous]) + "\n"
                    for profile, digest in retirements.items())
         next_entry = next_entry.rstrip(b"\n") + b"\n" + "".join(markers).encode()
+    elif renames:
+        # A fresh install can retire a provider before its dependent profiles.
+        # Save the validated plan before any rename so retry needs no symbols from it.
+        payload = catalog_marker + json.dumps(retirements) + "\n"
+        next_entry = next_entry.rstrip(b"\n") + b"\n" + payload.encode()
     files = extra_files
     for p, blob in built.items():
         enabled = catalog / blob.name

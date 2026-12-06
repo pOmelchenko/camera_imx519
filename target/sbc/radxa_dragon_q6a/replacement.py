@@ -1,4 +1,5 @@
 """Inspect the selected connector and establish which DTBO can be removed safely."""
+from functools import cache
 from pathlib import PurePosixPath
 import posixpath
 import subprocess
@@ -77,28 +78,85 @@ def sensor_on_port(tree, bus, phy, port):
     return matches[0]
 
 
-def overlay_paths(blob, tree):
-    """Map fragment nodes to absolute paths using dtc's external target fixups."""
+def overlay_fragments(blob):
+    roots = listing(blob, "/")
     targets = {}
-    if "__fixups__" in listing(blob, "/"):
+    if "__fixups__" in roots:
         for symbol in listing(blob, "/__fixups__", "-p"):
             for fixup in get(blob, "/__fixups__", symbol).split():
                 fragment, prop, offset = fixup.rsplit(":", 2)
                 if prop == "target" and offset == "0":
-                    targets[fragment] = get(tree, "/__symbols__", symbol)
-    paths = {}
-    for name in listing(blob, "/"):
+                    targets[fragment] = symbol
+    for name in roots:
         fragment = "/" + name
-        if "__overlay__" not in listing(blob, fragment):
-            continue
-        destination = get(blob, fragment, "target-path") or targets.get(fragment)
-        if not destination or not destination.startswith("/"):
-            raise ValueError(f"Не удалось определить назначение фрагмента {name} в {blob.name}.")
-        root = fragment + "/__overlay__"
+        if "__overlay__" in listing(blob, fragment):
+            yield fragment + "/__overlay__", get(blob, fragment, "target-path"), targets.get(fragment)
+
+
+def fragment_paths(blob, destinations):
+    paths = {}
+    for root, destination in destinations:
         for node in walk(blob, root):
             path = destination.rstrip("/") + node[len(root):] or "/"
             paths.setdefault(path, []).append(node)
     return paths
+
+
+def overlay_paths(blob, tree):
+    """Map fragments from an applied overlay. All its targets must be known."""
+    destinations = []
+    for root, path, symbol in overlay_fragments(blob):
+        destination = path or (get(tree, "/__symbols__", symbol) if symbol else None)
+        if not destination or not destination.startswith("/"):
+            raise ValueError(f"Не удалось определить назначение фрагмента {root} в {blob.name}.")
+        destinations.append((root, destination))
+    return fragment_paths(blob, destinations)
+
+
+def catalog_paths(blobs, tree):
+    """Resolve optional DTBOs using symbols exported by their catalog peers."""
+    fragments = {}
+    exports = {}
+    for profile, blob in blobs.items():
+        local = list(overlay_fragments(blob))
+        fragments.update({(profile, root): (path, symbol) for root, path, symbol in local})
+        if "__symbols__" in listing(blob, "/"):
+            for label in listing(blob, "/__symbols__", "-p"):
+                source = get(blob, "/__symbols__", label)
+                for root, _, _ in local:
+                    if source and under(source, root):
+                        exports.setdefault(label, []).append(((profile, root), source[len(root):]))
+                        break
+
+    @cache
+    def tree_symbol(symbol):
+        value = get(tree, "/__symbols__", symbol)
+        return value if value and value.startswith("/") else None
+
+    def resolve(fragment, visiting):
+        path, symbol = fragments[fragment]
+        if path:
+            return path if path.startswith("/") else None
+        if not symbol or fragment in visiting:
+            return None
+        direct = tree_symbol(symbol)
+        if direct:
+            return direct
+        candidates = set()
+        for provider, child in exports.get(symbol, ()):
+            parent = resolve(provider, visiting | {fragment})
+            if parent:
+                candidates.add(parent.rstrip("/") + child or "/")
+        return next(iter(candidates)) if len(candidates) == 1 else None
+
+    destinations = {profile: [] for profile in blobs}
+    for profile, root in fragments:
+        destination = resolve((profile, root), set())
+        if destination:
+            destinations[profile].append((root, destination))
+    # Optional overlays may need an unavailable or ambiguous provider. Retain
+    # their unresolved fragments, while still classifying any known targets.
+    return {profile: fragment_paths(blob, destinations[profile]) for profile, blob in blobs.items()}
 
 
 def camera_devices(tree, sensor):
@@ -115,9 +173,10 @@ def camera_devices(tree, sensor):
     return devices
 
 
-def port_profiles(blobs, tree, bus, phy, known_sensors):
+def port_profiles(blobs, tree, bus, phy, known_sensors, *, optional=False):
     """Find route owners, sensor extensions and CCI timing overlays on one port."""
-    paths = {profile: overlay_paths(blob, tree) for profile, blob in blobs.items()}
+    paths = (catalog_paths(blobs, tree) if optional else
+             {profile: overlay_paths(blob, tree) for profile, blob in blobs.items()})
     devices = set(known_sensors)
     for fragments in paths.values():
         for node in fragments:
