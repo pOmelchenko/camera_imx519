@@ -173,6 +173,90 @@ def camera_devices(tree, sensor):
     return devices
 
 
+def resource_property(prop):
+    return (prop.endswith("-supply") or prop == "clocks"
+            or prop.startswith("pinctrl-") and prop[8:].isdigit())
+
+
+def catalog_device_dependencies(blobs, paths, tree, bus, pins):
+    """Resolve phandles even when the sensor and its providers are inactive."""
+    sources = {profile: {source: path for path, nodes in fragments.items() for source in nodes}
+               for profile, fragments in paths.items()}
+    exported = {}
+    compatible = {}
+    for profile, blob in blobs.items():
+        for source, path in sources[profile].items():
+            value = get(blob, source, "compatible")
+            if value:
+                compatible[path] = value
+        if "__symbols__" in listing(blob, "/"):
+            for label in listing(blob, "/__symbols__", "-p"):
+                path = sources[profile].get(get(blob, "/__symbols__", label))
+                if path:
+                    exported.setdefault(label, set()).add(path)
+
+    @cache
+    def external_target(label):
+        current = get(tree, "/__symbols__", label)
+        candidates = exported.get(label, set())
+        return current or (next(iter(candidates)) if len(candidates) == 1 else None)
+
+    def dependency_property(prop):
+        return prop == "lens-focus" or resource_property(prop)
+
+    def reference_paths(blob, nodes):
+        if "__fixups__" in listing(blob, "/"):
+            for label in listing(blob, "/__fixups__", "-p"):
+                for fixup in get(blob, "/__fixups__", label).split():
+                    source, prop, _ = fixup.rsplit(":", 2)
+                    if source in nodes and dependency_property(prop) and (target := external_target(label)):
+                        yield nodes[source], prop, target
+
+        if "__local_fixups__" in listing(blob, "/"):
+            handles = {get(blob, source, "phandle", "x"): path for source, path in nodes.items()}
+            for fixup in walk(blob, "/__local_fixups__"):
+                source = fixup.removeprefix("/__local_fixups__")
+                if source not in nodes:
+                    continue
+                for prop in listing(blob, fixup, "-p"):
+                    if not dependency_property(prop):
+                        continue
+                    cells = get(blob, source, prop, "x").split()
+                    for offset in get(blob, fixup, prop, "x").split():
+                        target = handles.get(cells[int(offset, 16) // 4])
+                        if target:
+                            yield nodes[source], prop, target
+
+    dependencies = {}
+    for profile, blob in blobs.items():
+        for source, prop, target in reference_paths(blob, sources[profile]):
+            parent = posixpath.dirname(target)
+            lens = prop == "lens-focus" and parent == bus and target in compatible
+            power_or_clock = parent == "/" and compatible.get(target) in ("regulator-fixed", "fixed-clock")
+            if lens or resource_property(prop) and (parent == pins or power_or_clock):
+                dependencies.setdefault(source, set()).add(target)
+    return dependencies
+
+
+def dependency_paths(roots, dependencies):
+    reached = set(roots)
+    pending = list(roots)
+    while pending:
+        node = pending.pop()
+        for target in dependencies.get(node, ()):
+            if target not in reached:
+                reached.add(target)
+                pending.append(target)
+    return reached
+
+
+def private_dependencies(devices, dependencies):
+    """Keep providers with consumers outside the connector being replaced."""
+    owned = dependency_paths(devices, dependencies)
+    shared = dependency_paths(set(dependencies) - owned, dependencies)
+    return owned - shared
+
+
 def port_profiles(blobs, tree, bus, phy, known_sensors, *, optional=False):
     """Find route owners, sensor extensions and CCI timing overlays on one port."""
     paths = (catalog_paths(blobs, tree) if optional else
@@ -185,13 +269,24 @@ def port_profiles(blobs, tree, bus, phy, known_sensors, *, optional=False):
                 if any(part.split("@")[0] == "endpoint" for part in parts[1:]):
                     devices.add(bus + "/" + parts[0])
     # Power and clock fragments can be shipped separately from the sensor graph.
-    resources = set()
     all_paths = {path for fragments in paths.values() for path in fragments}
     pins = get(tree, "/__symbols__", "tlmm")
-    for device in devices:
-        if get(tree, device, "compatible"):
-            resources.update(camera_resources(tree, camera_devices(tree, device), all_paths, pins, None))
-    owned = devices | resources
+    if optional:
+        owned = devices | private_dependencies(devices, catalog_device_dependencies(blobs, paths, tree, bus, pins))
+    else:
+        active_devices = set()
+        for device in devices:
+            if get(tree, device, "compatible"):
+                active_devices.update(camera_devices(tree, device))
+        resources = camera_resources(tree, active_devices, all_paths, pins, None)
+        if resources:
+            retained = {path for path in all_paths - resources
+                        if all(not under(path, node) for node in active_devices)}
+            shared = camera_resources(tree, retained, resources, pins, None)
+            # Fixup offsets distinguish every clock phandle from its arguments.
+            shared.update(dependency_paths(retained, catalog_device_dependencies(blobs, paths, tree, bus, pins)))
+            resources -= shared
+        owned = devices | active_devices | resources
     return {
         profile: fragments for profile, fragments in paths.items()
         if any(under(path, phy) or any(under(path, node) for node in owned) for path in fragments)
@@ -222,7 +317,7 @@ def camera_resources(tree, devices, paths, pins, power_gpio):
     while pending:
         node = pending.pop()
         for prop in listing(tree, node, "-p"):
-            if prop.endswith("-supply") or prop == "clocks" or prop.startswith("pinctrl-") and prop[8:].isdigit():
+            if resource_property(prop):
                 refs = get(tree, node, prop, "x").split()
                 # For clocks only the first cell is unambiguously a provider.
                 for ref in refs[:1] if prop == "clocks" else refs:

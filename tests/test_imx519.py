@@ -563,6 +563,69 @@ class InstallerTest(unittest.TestCase):
             self.install(replace=True)
         self.assertEqual(before, self.snapshot())
 
+    def test_replace_keeps_power_overlay_used_by_other_connector(self):
+        power = self.overlay("shared-power", """&{/} {
+            shared_power: shared-power { compatible = "regulator-fixed"; };
+        };""")
+        old = self.old_camera("cam1", "21", """&cci0_i2c0 {
+            previous@21 { vana-supply = <&shared_power>; };
+        };""")
+        neighbor = self.overlay("neighbor", """&cci1_i2c0 {
+            neighboring-camera@21 { compatible = "sony,imx296"; vana-supply = <&shared_power>; };
+        };""")
+        self.stock.write_text(self.original + f"devicetree-overlay {power} {old} {neighbor}\n")
+
+        self.assertTrue(self.install("cam1", replace=True)[1])
+        selected = self.installer.fields(self.stock.read_text().splitlines(), "devicetree-overlay")[0]
+        self.assertIn(power, selected)
+        self.assertIn(neighbor, selected)
+        self.assertNotIn(old, selected)
+        self.assertTrue((self.esp / power[1:]).exists())
+        self.assertTrue((self.esp / (old[1:] + ".disabled")).exists())
+
+    def test_optional_camera_retires_separate_lens_and_power_overlays(self):
+        power = self.overlay("optional-power", """&{/} {
+            optional_power: optional-power { compatible = "regulator-fixed"; };
+        };""")
+        lens = self.overlay("optional-lens", """&cci1_i2c1 {
+            optional_lens: old-lens@c { compatible = "asahi-kasei,ak7375"; reg = <0xc>;
+                vdd-supply = <&optional_power>;
+            };
+        };""")
+        old = self.old_camera("cam3", "21", """&cci1_i2c1 {
+            previous@21 { lens-focus = <&optional_lens>; };
+        };""")
+        alternate = self.stock.with_name("optional-camera.conf")
+        alternate.write_text(self.original + f"devicetree-overlay {power} {lens} {old}\n")
+        old_bytes = [(self.esp / profile[1:]).read_bytes() for profile in (power, lens, old)]
+
+        self.assertTrue(self.install("cam3")[1])
+        self.assertFalse(self.install("cam3")[1])
+        self.assertFalse(any((self.esp / profile[1:]).exists() for profile in (power, lens, old)))
+        archived = self.installer.fields(alternate.read_text().splitlines(), "devicetree-overlay")[0]
+        self.assertEqual([(self.esp / path[1:]).read_bytes() for path in archived], old_bytes)
+
+    def test_replace_keeps_shared_second_clock_of_retained_camera(self):
+        clock = self.overlay("shared-clock", """&{/} {
+            shared_clk: shared-clock { compatible = "fixed-clock"; #clock-cells = <0>; };
+        };""")
+        old = self.old_camera("cam1", "21", """&cci0_i2c0 {
+            previous@21 { clocks = <&shared_clk>; };
+        };""")
+        neighbor = self.overlay("neighbor", """&{/} {
+            primary_clk: primary-clock { compatible = "fixed-clock"; #clock-cells = <0>; };
+        };
+        &cci1_i2c0 { neighboring-camera@21 {
+            compatible = "sony,imx296"; clocks = <&primary_clk>, <&shared_clk>;
+        }; };""")
+        self.stock.write_text(self.original + f"devicetree-overlay {clock} {old} {neighbor}\n")
+
+        self.assertTrue(self.install("cam1", replace=True)[1])
+        selected = self.installer.fields(self.stock.read_text().splitlines(), "devicetree-overlay")[0]
+        self.assertIn(clock, selected)
+        self.assertIn(neighbor, selected)
+        self.assertNotIn(old, selected)
+
     def test_optional_overlay_dependencies_do_not_block_camera_installation(self):
         panel = self.overlay("z-panel", "&{/} { optional_panel: spare-panel {}; };")
         tuning = self.overlay("b-tuning", "&optional_panel { optional_timing: timing {}; };")
