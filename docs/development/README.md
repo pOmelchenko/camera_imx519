@@ -28,3 +28,11 @@
 Хронология остаётся в Git; даты и версии сохраняются у источников и результатов.
 Тяжёлые кадры, логи, сборки и зависимости не входят в Git: здесь достаточно
 компактного результата со ссылкой и хешем внешнего артефакта.
+
+## Qualification issues
+
+- Installed CAM3 profile · [#6](https://github.com/pOmelchenko/camera_imx519/issues/6)
+- Additional focus modes · [#7](https://github.com/pOmelchenko/camera_imx519/issues/7)
+
+Check the linked issues for scope, prerequisites and current decisions.
+Only the documented test configuration carries a hardware result.
