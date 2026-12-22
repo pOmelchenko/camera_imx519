@@ -1,0 +1,7 @@
+9583a998acebc48ee16f5a21ae8b39b95bce3008c4fbe154c0c5df8a3fd9a1c3  camss-pdaf.patch
+e68ac106357dd7dc26aff80b4d0885b4e8199d63ee5e8062c7a5ea31d6cdbbe6  evidence/2026-09-25-concurrent-raw-phase-five-modes.json
+81cefa4bc9fa714828fcf6e4944c24cbff8d87c316f518668cfa488f3198a72a  evidence/2026-09-25-dual-meta-pairing.json
+6dd9c6f8c90b73f3bee24a856a712db24d5a75c3c797f8dc52ec2d5a7141ac25  evidence/2026-09-25-image-phase-pairing.json
+65934af05759762e561f0e27c20f16773acd2765bdc78aa4cbb7bfb0083cbaa2  evidence/2026-09-25-libcamera-pdaf.json
+81e73633be705fa45568605b19285aa1bbc73929468c198c566cc818e818298d  evidence/2026-09-25-pdaf-five-modes.json
+4cc17da2ed5d55183e46ab5beaea2310c4af75152e406a9f20431fd88aa9daf5  evidence/2026-09-25-snapshot-pdaf.json

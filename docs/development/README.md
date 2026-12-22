@@ -31,6 +31,9 @@
 
 ## Qualification issues
 
+The [experimental Q6A phase capture record](../../target/sbc/radxa_dragon_q6a/research/pdaf/README.md)
+preserves the historical CAMSS measurements and the limits of the tests.
+
 - Installed CAM3 profile · [#6](https://github.com/pOmelchenko/camera_imx519/issues/6)
 - Additional focus modes · [#7](https://github.com/pOmelchenko/camera_imx519/issues/7)
 
