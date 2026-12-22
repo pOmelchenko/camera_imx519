@@ -1,0 +1,29 @@
+name: Q6A preview
+on:
+  pull_request:
+    paths:
+      - 'target/sbc/radxa_dragon_q6a/demo/**'
+      - 'target/sbc/radxa_dragon_q6a/tools/preview.sh'
+      - 'target/sbc/radxa_dragon_q6a/Makefile'
+      - '.github/workflows/preview.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: target/sbc/radxa_dragon_q6a
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libcamera-dev libsdl2-dev libgles-dev libgl1-mesa-dri xvfb xauth
+      - run: make demo && sh tools/preview.sh --help
+      - name: Run the synthetic filter checks on Mesa
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          SDL_VIDEO_X11_FORCE_EGL: "1"
+        run: xvfb-run -a make check
