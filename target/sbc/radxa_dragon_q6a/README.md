@@ -26,6 +26,11 @@ I2C/reset J16/J7 проходят через преобразователи 1,8�
 и подтверждённую распиновку. Противоречивые `Top/Bottom` в каталоге Arducam
 не определяют ориентацию имеющегося разъёма.
 
+## Focus measurement
+
+Use the [printable charts and offline scorer](test-charts/README.md)
+to compare a fixed image region across manual and automatic focus trials.
+
 ## Порты и профиль модуля
 
 | Разъём | Шина сенсора и объектива | Приёмник | GPIO включения |
