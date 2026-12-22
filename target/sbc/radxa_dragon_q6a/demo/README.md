@@ -41,8 +41,9 @@ toggle filtering, **1–3** to change strength, **F** for full screen and
 interactive session.
 
 Read `RESULT` after the run. `frames` counts displayed frames.
-`dropped` counts older completed requests skipped to keep the view current.
-`errors` counts capture errors. Check all three before comparing with the
+`dropped` counts valid older frames skipped to keep the view current.
+`errors` counts failed captures, including superseded requests. Check all
+three before comparing with the
 [October CAM3 record](../validation/cam3-2026-10-11.json). That run used
 a 400 kHz experimental configuration. The [current CAM3 guide](../../../../docs/guides/sbc/radxa_dragon_q6a.md)
 documents the 100 kHz profile separately.

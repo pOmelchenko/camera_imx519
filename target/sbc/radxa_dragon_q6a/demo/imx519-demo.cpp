@@ -39,6 +39,21 @@ static void require(bool good, const std::string &message)
     if (!good) throw std::runtime_error(message);
 }
 
+struct FrameCounts {
+    unsigned dropped = 0, errors = 0;
+
+    bool shouldDisplay(FrameMetadata::Status status, bool superseded)
+    {
+        if (status != FrameMetadata::FrameSuccess)
+            ++errors;
+        else if (superseded)
+            ++dropped;
+        else
+            return true;
+        return false;
+    }
+};
+
 class Capture {
     struct Mapping { void *base; size_t length; uint8_t *data; int fd; };
     CameraManager manager_;
@@ -63,7 +78,7 @@ class Capture {
 
 public:
     unsigned width = 0, height = 0, stride = 0;
-    unsigned dropped = 0, errors = 0;
+    FrameCounts counts;
     ~Capture() { stop(); }
 
     void start(unsigned wantedWidth, unsigned wantedHeight, const std::string &cameraId)
@@ -131,8 +146,8 @@ public:
             Request *old = complete_.front();
             complete_.pop_front();
             lock.unlock();
+            counts.shouldDisplay(buffer(old)->metadata().status, true);
             recycle(old);
-            ++dropped;
             lock.lock();
         }
         Request *result = complete_.front();
@@ -516,6 +531,14 @@ public:
 
 static int selfTest()
 {
+    FrameCounts counts;
+    require(!counts.shouldDisplay(FrameMetadata::FrameError, true) &&
+            !counts.shouldDisplay(FrameMetadata::FrameSuccess, true) &&
+            !counts.shouldDisplay(FrameMetadata::FrameError, false) &&
+            counts.shouldDisplay(FrameMetadata::FrameSuccess, false) &&
+            counts.dropped == 1 && counts.errors == 2,
+            "Skipped requests must preserve capture errors");
+
     constexpr unsigned width = 320, height = 200;
     Renderer renderer(width, height, true);
     std::mt19937 random(234);
@@ -710,8 +733,9 @@ int main(int argc, char **argv)
                 continue;
             }
             FrameBuffer *buffer = capture.buffer(request);
-            if (buffer->metadata().status != FrameMetadata::FrameSuccess) {
-                ++capture.errors; capture.recycle(request); continue;
+            if (!capture.counts.shouldDisplay(buffer->metadata().status, false)) {
+                capture.recycle(request);
+                continue;
             }
             if (!displayed) firstTimestamp = buffer->metadata().timestamp;
             lastTimestamp = buffer->metadata().timestamp;
@@ -726,7 +750,7 @@ int main(int argc, char **argv)
                 double fps = (displayed - reportFrames) / interval;
                 renderer.updateTitle(fps);
                 std::cout << "PERF fps=" << fps << " frames=" << displayed << " dropped="
-                          << capture.dropped << " errors=" << capture.errors << std::endl;
+                          << capture.counts.dropped << " errors=" << capture.counts.errors << std::endl;
                 reportFrames = displayed; lastReport = lastFrame;
             }
         }
@@ -736,8 +760,8 @@ int main(int argc, char **argv)
         double fps = displayed > 1 && lastTimestamp > firstTimestamp ?
                      (displayed - 1) * 1e9 / double(lastTimestamp - firstTimestamp) : 0;
         std::cout << "RESULT frames=" << displayed << " output_fps=" << fps
-                  << " seconds=" << seconds << " dropped=" << capture.dropped
-                  << " errors=" << capture.errors << std::endl;
+                  << " seconds=" << seconds << " dropped=" << capture.counts.dropped
+                  << " errors=" << capture.counts.errors << std::endl;
         return frameLimit && displayed != frameLimit ? 2 : 0;
     } catch (const std::exception &error) {
         std::cerr << "ERROR " << error.what() << std::endl;
