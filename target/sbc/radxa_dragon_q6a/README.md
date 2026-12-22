@@ -5,6 +5,9 @@
 Ревизия камеры и артикул шлейфа неизвестны.
 [Протоколы захвата и условия испытаний](../../../docs/guides/sbc/radxa_dragon_q6a.md).
 
+For an optional live comparison and a synthetic filter test, see the
+[GPU preview](demo/README.md). Build it separately from the camera installer.
+
 ## Подключение
 
 Для показанного UC-875 Rev.B исходные материалы дают 15 контактов и
