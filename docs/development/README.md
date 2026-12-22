@@ -36,3 +36,17 @@
 
 Check the linked issues for scope, prerequisites and current decisions.
 Only the documented test configuration carries a hardware result.
+
+## Q6A autofocus pause
+
+The [offline regression for #12](https://github.com/pOmelchenko/camera_imx519/issues/12)
+builds the AF algorithm from the [runtime patches](../../target/sbc/radxa_dragon_q6a/libcamera)
+with a host C++17 compiler and test doubles for the libcamera interfaces.
+Run `python3 -m unittest discover -s tests -p test_af_pause.py -v` from the
+repository root with Git and `c++` on PATH.
+
+In continuous mode a deferred pause stays pending during the scan. The
+frame that reports phase convergence must report both `Focused` and
+`Paused`. The test checks that the lens stays put until `Resume` and
+covers immediate pause and contrast fallback. Qualification on CAM3
+remains in [#7](https://github.com/pOmelchenko/camera_imx519/issues/7).

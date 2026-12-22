@@ -79,7 +79,7 @@
  	positions_.clear();
  	constexpr unsigned int kCoarseSteps = 8;
  	for (unsigned int i = 0; i <= kCoarseSteps; ++i)
-@@ -171,18 +189,75 @@
+@@ -171,18 +189,77 @@
  {
  	if (!enabled_)
  		return;
@@ -100,6 +100,8 @@
 +				} else if (std::abs(phase) <= 5) {
 +					state_ = controls::AfStateFocused;
 +					stage_ = Stage::Monitor;
++					if (pauseDeferred_)
++						paused_ = true;
 +					lowScoreCount_ = 0;
 +					if (stats && stats->valid && stats->focusSamples >= 64) {
 +						double samples = stats->focusSamples;
