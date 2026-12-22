@@ -1,0 +1,2 @@
+# Preserve the unified diff's leading space on empty and tab-indented context lines.
+camss-pdaf.patch -text -whitespace
